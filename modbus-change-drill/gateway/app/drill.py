@@ -1,11 +1,16 @@
-"""换号演练状态机。
+"""换号演练状态机 + 表计注册表。
 
-流程：预检（占用检查 + 读当前序列号）→ 暂停该表采样 → 写站号 → 核验窗口内反复取证：
-  提交条件（两条同时具备才改走新号）：
-    1. 旧站号不再应答
-    2. 新站号读到与预检一致的序列号
-  窗口耗尽仍证据不足 → 标为待核验（pending_verification），该表采样保持暂停。
-  复查（recheck）只读：重复取证，绝不再写站号。
+采样调度已拆到 :mod:`app.sampler`：每张表一个独立周期节拍、单飞采样、
+手动请求搭车、暂停复查 409、超时保留上次读数。本模块只负责：
+
+- 表计/换号单的内存状态与视图；
+- 换号流程：预检（占用检查 + 读当前序列号）→ 暂停本表采样 → 写站号 →
+  核验窗口内反复取证：
+    提交条件（两条同时具备才改走新号）：
+      1. 旧站号不再应答
+      2. 新站号读到与预检一致的序列号
+    窗口耗尽仍证据不足 → 标为待核验（pending_verification），该表采样保持暂停。
+- 复查（recheck）只读：重复取证，绝不再写站号。
 """
 from __future__ import annotations
 
@@ -17,6 +22,11 @@ from datetime import datetime, timezone
 
 from . import bus
 from .config import MeterConfig, Settings
+from .errors import DrillError  # re-exported for backward compatibility
+from .sampler import MeterRuntime
+
+__all__ = ["Drill", "DrillError", "MeterState", "ChangeRecord",
+           "COMMITTED", "PENDING", "VERIFYING"]
 
 COMMITTED = "committed"
 PENDING = "pending_verification"
@@ -25,13 +35,6 @@ VERIFYING = "verifying"
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-
-
-class DrillError(Exception):
-    def __init__(self, status_code: int, detail: str):
-        super().__init__(detail)
-        self.status_code = status_code
-        self.detail = detail
 
 
 @dataclass
@@ -96,9 +99,14 @@ class Drill:
             m.id: MeterState(cfg=m, station_id=m.station_id) for m in settings.meters
         }
         self.changes: dict[str, ChangeRecord] = {}
+        # 换号/复查状态机的串行锁（与采样单飞互不阻塞）
         self._locks = {mid: asyncio.Lock() for mid in self.meters}
+        # 每张表独立的采样调度器
+        self.runtimes: dict[str, MeterRuntime] = {
+            mid: MeterRuntime(self, m) for mid, m in self.meters.items()
+        }
         self._seq = itertools.count(1)
-        self._sampler_task: asyncio.Task | None = None
+        self._sampler_started = False
 
     # ---------------- 基础 ----------------
     def get_meter(self, meter_id: str) -> MeterState:
@@ -107,8 +115,14 @@ class Drill:
             raise DrillError(404, f"未知表计: {meter_id}")
         return m
 
+    def meter_view(self, meter_id: str) -> dict:
+        m = self.get_meter(meter_id)
+        view = m.view()
+        view["scheduler"] = self.runtimes[meter_id].stats_view()
+        return view
+
     def list_meters(self) -> list[dict]:
-        return [m.view() for m in self.meters.values()]
+        return [self.meter_view(m.cfg.id) for m in self.meters.values()]
 
     def get_change(self, change_id: str) -> ChangeRecord:
         ch = self.changes.get(change_id)
@@ -116,60 +130,22 @@ class Drill:
             raise DrillError(404, f"未知换号单: {change_id}")
         return ch
 
-    # ---------------- 采样 ----------------
+    # ---------------- 采样调度（委托给每表 runtime） ----------------
     async def sample_now(self, meter_id: str) -> dict:
-        """值班员手动采样。不受其它表换号影响；本表在演练中则拒绝。"""
-        m = self.get_meter(meter_id)
-        if m.active_change_id is not None or m.sampling != "active":
-            raise DrillError(409, f"表 {meter_id} 正在换号演练，采样已暂停")
-        async with self._locks[meter_id]:
-            return await self._do_sample(m)
-
-    async def _do_sample(self, m: MeterState) -> dict:
-        t0 = time.monotonic()
-        cfg, timeout = m.cfg, self.settings.bus_timeout_s
-        serial = await bus.read_serial(cfg.host, cfg.port, m.station_id, timeout)
-        reading = await bus.read_reading(cfg.host, cfg.port, m.station_id, timeout)
-        elapsed_ms = (time.monotonic() - t0) * 1000
-        m.serial = serial
-        m.last_reading = reading
-        m.last_sample_at = _now_iso()
-        m.last_error = None
-        return {
-            "meter_id": cfg.id,
-            "station_id": m.station_id,
-            "serial": serial,
-            "reading": reading,
-            "elapsed_ms": round(elapsed_ms, 1),
-            "sampled_at": m.last_sample_at,
-        }
-
-    async def _sampler_loop(self):
-        while True:
-            await asyncio.sleep(self.settings.sample_interval_s)
-            for m in self.meters.values():
-                if m.sampling != "active" or m.active_change_id is not None:
-                    continue  # 演练中的表暂停采样
-                if self._locks[m.cfg.id].locked():
-                    continue
-                try:
-                    async with self._locks[m.cfg.id]:
-                        await self._do_sample(m)
-                except Exception as exc:  # 采样失败不中断巡检
-                    m.last_error = str(exc)
+        """手动采样：合并/发起该表唯一的单飞采样；暂停排队语义见 MeterRuntime。"""
+        self.get_meter(meter_id)  # 未知表 -> 404
+        return await self.runtimes[meter_id].manual()
 
     async def start_sampler(self):
-        if self._sampler_task is None:
-            self._sampler_task = asyncio.create_task(self._sampler_loop())
+        if not self._sampler_started:
+            for rt in self.runtimes.values():
+                rt.start()
+            self._sampler_started = True
 
     async def stop_sampler(self):
-        if self._sampler_task is not None:
-            self._sampler_task.cancel()
-            try:
-                await self._sampler_task
-            except asyncio.CancelledError:
-                pass
-            self._sampler_task = None
+        for rt in self.runtimes.values():
+            await rt.stop()
+        self._sampler_started = False
 
     # ---------------- 换号 ----------------
     async def start_change(self, meter_id: str, new_station: int,
@@ -180,14 +156,31 @@ class Drill:
                 raise DrillError(409, f"表 {meter_id} 已有进行中的换号单 {m.active_change_id}")
             if new_station == m.station_id:
                 raise DrillError(409, f"新站号 {new_station} 与当前站号相同")
+            # 全厂注册表唯一策略：纯内存检查，不触碰总线；不通过则表状态不变
             self._check_not_occupied_sync(meter_id, new_station)
-            await self._check_not_occupied_on_bus(m, new_station)
 
-            cfg, timeout = m.cfg, self.settings.bus_timeout_s
+            # 立即暂停本表采样：此后周期节拍不再发采样请求；已在途的那一轮
+            # 允许跑完，排队等待它的手动请求会在结束时复查暂停态 -> 409。
+            m.sampling = "paused"
             try:
-                serial_expected = await bus.read_serial(cfg.host, cfg.port, m.station_id, timeout)
-            except bus.BusError as exc:
-                raise DrillError(502, f"预检失败：站号 {m.station_id} 读不到序列号（{exc}），未做任何改动") from exc
+                await self._check_not_occupied_on_bus(m, new_station)
+                cfg, timeout = m.cfg, self.settings.bus_timeout_s
+                try:
+                    serial_expected = await bus.read_serial(
+                        cfg.host, cfg.port, m.station_id, timeout)
+                except bus.BusError as exc:
+                    raise DrillError(
+                        502, f"预检失败：站号 {m.station_id} 读不到序列号（{exc}），未做任何改动"
+                    ) from exc
+            except DrillError:
+                # 换号单尚未建立：启动前检查被退回/失败，回滚暂停，采样恢复
+                m.sampling = "active"
+                raise
+            except Exception as exc:  # 兜底：任何预检异常都不能把表卡在暂停态
+                m.sampling = "active"
+                if isinstance(exc, bus.BusError):
+                    raise DrillError(502, f"换号预检异常：{exc}，未做任何改动") from exc
+                raise
 
             ch = ChangeRecord(
                 id=f"CHG-{next(self._seq):04d}",
@@ -198,12 +191,16 @@ class Drill:
             )
             self.changes[ch.id] = ch
             m.active_change_id = ch.id
-            m.sampling = "paused"  # 发出改号后暂停这台表的采样
-            ch.log("created", note="预检通过，暂停本表采样", serial_expected=serial_expected)
+            ch.log("pause_sampling",
+                   note="换号发起，本表采样暂停；在途采样跑完即止，"
+                        "先前排队的手动请求轮到时若仍暂停则返回 409",
+                   scheduler=self.runtimes[meter_id].stats.view())
+            ch.log("created", note="预检通过", serial_expected=serial_expected)
 
             ch.log("write_sent", register=bus.STATION_ADDR, value=new_station)
             try:
-                await bus.write_station_id(cfg.host, cfg.port, m.station_id, new_station, timeout)
+                await bus.write_station_id(cfg.host, cfg.port, m.station_id,
+                                           new_station, timeout)
                 ch.write_response = "ok"
             except bus.BusTimeout:
                 # 写应答丢失：写可能已生效，只能靠核验取证
@@ -221,7 +218,8 @@ class Drill:
                     break
                 if time.monotonic() >= deadline:
                     ch.status = PENDING
-                    ch.log("pending_verification", note="证据不足，标为待核验；复查只读，不再写站号")
+                    ch.log("pending_verification",
+                           note="证据不足，标为待核验；复查只读，不再写站号")
                     break
                 await asyncio.sleep(0.3)
             return ch

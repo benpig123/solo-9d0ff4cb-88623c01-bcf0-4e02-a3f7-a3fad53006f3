@@ -25,9 +25,14 @@ class FaultsUpdate(BaseModel):
     drop_write_responses: bool | None = Field(
         default=None, description="写站号已生效但不回应答（客户端只见超时）")
     new_id_silent_seconds: float | None = Field(
-        default=None, description="改号后新站号静默秒数（模拟核验超时）")
+        default=None, ge=0, le=120, description="改号后新站号静默秒数（模拟核验超时）")
     old_id_linger: bool | None = Field(
         default=None, description="改号后旧站号仍应答（证据冲突）")
+    response_delay_s: float | None = Field(
+        default=None, ge=0, le=60,
+        description="每个 Modbus 应答前额外延迟秒数（模拟慢表，演练单飞/手动排队）")
+    offline: bool | None = Field(
+        default=None, description="整表失联：可连接但对所有请求不应答（演练超时保留+恢复）")
 
 
 class ResetRequest(BaseModel):
@@ -70,11 +75,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/meters/{meter_id}")
     async def get_meter(meter_id: str):
-        return drill.get_meter(meter_id).view()
+        return drill.meter_view(meter_id)
 
     @app.post("/meters/{meter_id}/sample")
     async def sample_meter(meter_id: str):
-        """手动采样：返回读数及耗时。其它表核验未结束不影响本接口。"""
+        """手动采样：与后台调度共用每表单飞采样。
+
+        到达时若已有在途采样则返回其结果；否则发起一轮新采样。
+        若等待期间本表进入换号暂停，轮到时返回 409。其它表的调度互不影响。
+        """
         return await drill.sample_now(meter_id)
 
     # ---------------- 换号演练 ----------------

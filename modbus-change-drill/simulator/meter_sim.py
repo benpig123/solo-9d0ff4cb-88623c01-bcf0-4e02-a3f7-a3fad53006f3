@@ -15,6 +15,8 @@
   drop_write_responses    写站号已生效，但不回写应答（客户端看到的只是超时）
   new_id_silent_seconds   改号后 N 秒内新站号不应答（模拟核验超时）
   old_id_linger           改号后旧站号仍继续应答（证据冲突，阻断提交）
+  response_delay_s        每个应答前延迟 N 秒（模拟慢表，演练单飞/手动排队）
+  offline                 整表失联：可连接但对所有请求不应答（演练超时保留+恢复）
 """
 from __future__ import annotations
 
@@ -27,13 +29,18 @@ import time
 from dataclasses import asdict, dataclass
 
 from fastapi import FastAPI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class FaultsUpdate(BaseModel):
     drop_write_responses: bool | None = None
-    new_id_silent_seconds: float | None = None
+    new_id_silent_seconds: float | None = Field(default=None, ge=0, le=120)
     old_id_linger: bool | None = None
+    response_delay_s: float | None = Field(
+        default=None, ge=0, le=60,
+        description="每个 Modbus 应答前额外延迟秒数（模拟慢表，用于排队/单飞演练）")
+    offline: bool | None = Field(
+        default=None, description="失联开关：TCP 仍可连接但对任何请求都不应答（模拟单表失联超时）")
 
 
 class ResetRequest(BaseModel):
@@ -57,6 +64,8 @@ class Faults:
     drop_write_responses: bool = False
     new_id_silent_seconds: float = 0.0
     old_id_linger: bool = False
+    response_delay_s: float = 0.0
+    offline: bool = False
 
 
 @dataclass
@@ -171,8 +180,13 @@ class MeterSim:
                     break
                 pdu = await reader.readexactly(length - 1)
                 resp = await self.handle_pdu(uid, pdu)
+                if self.faults.offline:
+                    # 单表失联：TCP 连接仍在，但对任何请求都不应答（客户端确定性超时）
+                    continue
                 if resp is None:
                     continue  # 不应答
+                if self.faults.response_delay_s > 0:
+                    await asyncio.sleep(self.faults.response_delay_s)  # 模拟慢表
                 out = struct.pack(">HHHB", tid, 0, len(resp) + 1, uid) + resp
                 writer.write(out)
                 await writer.drain()

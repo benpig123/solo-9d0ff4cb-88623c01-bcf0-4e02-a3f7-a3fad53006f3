@@ -13,6 +13,7 @@ class MeterConfig:
     port: int            # Modbus TCP 端口
     station_id: int      # 当前（已提交）站号
     control_url: str     # 样表故障注入控制口
+    interval_s: float | None = None  # 本表采样周期；缺省用 Settings.sample_interval_s
 
 
 @dataclass(frozen=True)
